@@ -1,8 +1,9 @@
+/** Address of a key: the path of nested maps and the key inside the last one. */
 export interface Cursor {
-  mapPath: string[];
-  key: string;
+  readonly mapPath: readonly string[];
+  readonly key: string;
 }
 
-export function cursorAt(mapPath: string[], key: string): Cursor {
+export function cursorAt(mapPath: readonly string[], key: string): Cursor {
   return { mapPath: [...mapPath], key };
 }

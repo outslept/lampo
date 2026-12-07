@@ -1,45 +1,32 @@
+import { cursorAt, type Cursor } from "./cursor.js";
+import { MissingPrerequisiteError } from "./errors.js";
+import { applyOperation } from "./handlers.js";
 import {
-  handleAssignElemEmptyList,
-  handleAssignElemEmptyMap,
-  handleAssignElemMapPrimitive,
-  handleAssignElemPrimitive,
-  handleAssignEmptyList,
-  handleAssignEmptyMap,
-  handleAssignPrimitive,
-  handleDeleteElemListElement,
-  handleDeleteElemMapKey,
-  handleDeleteKey,
-  handleDeleteListElement,
-  handleInsertElemListPrimitive,
-  handleInsertListPrimitive,
-} from "./handlers.js";
-import {
+  createMapNode,
   LIST_HEAD,
-  LIST_TAIL,
   namespaceKey,
   type ElemId,
   type ListNode,
   type MapNode,
+  type RegNode,
 } from "./model.js";
-import {
-  fromWire,
-  isOp,
-  toWire,
-  type JsonPrimitive,
-  type Operation,
-  type WireOperation,
-} from "./op.js";
+import { fromWire, toWire, type JsonPrimitive, type Operation, type WireOperation } from "./op.js";
 import {
   cmpTimestampStr,
   LamportClock,
-  tsFromString,
   tsToString,
   type ReplicaID,
   type TimestampStr,
 } from "./timestamp.js";
-import { descendMap, getListNodeAt } from "./tree.js";
-import type { Cursor } from "./cursor.js";
+import { findMap, getListNodeAt, iterateLiveIds } from "./tree.js";
 
+/**
+ * Highest counter seen per replica.
+ *
+ * It describes a complete history only when the operations of every replica are
+ * delivered in increasing order, because Lamport counters of one replica are not
+ * contiguous. Use it with a transport that preserves per-sender order.
+ */
 export type StateVector = Record<ReplicaID, number>;
 
 export type Snapshot = {
@@ -51,6 +38,12 @@ export type Snapshot = {
   ops: WireOperation[];
 };
 
+/** A remote operation that could not be applied. It is kept for inspection and never retried. */
+export interface FailedOp {
+  readonly op: Operation;
+  readonly error: unknown;
+}
+
 type DebugComposite = {
   reg?: JsonPrimitive[];
   map?: DebugMap;
@@ -59,22 +52,34 @@ type DebugComposite = {
 type DebugMap = Record<string, DebugComposite>;
 type DebugList = Array<{ id: ElemId; value: DebugComposite }>;
 
+function createVector(): StateVector {
+  // No prototype: replica ids such as "constructor" or "__proto__" must be plain keys.
+  const vector: StateVector = Object.create(null);
+  return vector;
+}
+
+function seenUpTo(vector: StateVector, replica: ReplicaID): number {
+  return Object.hasOwn(vector, replica) ? (vector[replica] ?? 0) : 0;
+}
+
+function sortedValues(reg: RegNode): JsonPrimitive[] {
+  return [...reg.values].toSorted(([a], [b]) => cmpTimestampStr(a, b)).map(([, value]) => value);
+}
+
 export class JsonCrdtDocument {
   private readonly replicaId: ReplicaID;
   private readonly clock: LamportClock;
-  private readonly processed: Set<TimestampStr>;
-  private readonly root: MapNode;
-
-  private readonly pendingById: Map<TimestampStr, Operation> = new Map();
-  private draining = false;
-
+  private readonly processed = new Set<TimestampStr>();
+  private readonly root: MapNode = createMapNode();
+  private readonly pendingById = new Map<TimestampStr, Operation>();
+  private readonly failedById = new Map<TimestampStr, FailedOp>();
+  private readonly vector: StateVector = createVector();
   private readonly opLog: WireOperation[] = [];
+  private logPruned = false;
 
   constructor(replicaId: ReplicaID, counterStart = 0) {
     this.replicaId = replicaId;
     this.clock = new LamportClock(replicaId, counterStart);
-    this.processed = new Set<TimestampStr>();
-    this.root = { kind: "map", entries: new Map(), presence: new Map() };
   }
 
   getReplicaId(): ReplicaID {
@@ -90,159 +95,146 @@ export class JsonCrdtDocument {
   }
 
   getStateVector(): StateVector {
-    const sv: StateVector = {};
-    for (const id of this.processed) {
-      const { c, p } = tsFromString(id);
-      sv[p] = Math.max(sv[p] ?? 0, c);
-    }
-    return sv;
+    return { ...this.vector };
   }
 
   getPendingCount(): number {
     return this.pendingById.size;
   }
 
+  /** Ids of operations waiting for a dependency or a prerequisite, in timestamp order. */
   getPendingIds(): TimestampStr[] {
-    return Array.from(this.pendingById.keys()).toSorted();
+    return [...this.pendingById.keys()].toSorted(cmpTimestampStr);
   }
 
+  /** Remote operations that were rejected while draining the pending queue. */
+  getFailedOps(): ReadonlyMap<TimestampStr, FailedOp> {
+    return this.failedById;
+  }
+
+  /**
+   * Applies a remote operation, or keeps it pending until its dependencies arrive.
+   * @throws {TypeError} When the wire operation is malformed.
+   */
   receiveWire(wire: WireOperation): void {
-    const op = fromWire(wire);
-    this.apply(op);
+    this.apply(fromWire(wire));
   }
 
-  receiveWireBatch(wires: WireOperation[]): void {
-    for (const w of wires) this.receiveWire(w);
+  /** Applies operations in order. An error stops the batch; earlier operations stay applied. */
+  receiveWireBatch(wires: readonly WireOperation[]): void {
+    for (const wire of wires) this.receiveWire(wire);
   }
 
+  /** Operations the peer has not seen, in application order. The result must not be mutated. */
   exportDeltaSince(peer: StateVector): WireOperation[] {
-    const out: WireOperation[] = [];
-    for (const w of this.opLog) {
-      const max = peer[w.id.p] ?? 0;
-      if (w.id.c > max) out.push(w);
-    }
-    return out;
+    return this.opLog.filter((w) => w.id.c > seenUpTo(peer, w.id.p));
   }
 
+  /**
+   * @throws {Error} After {@link JsonCrdtDocument.pruneOpLog}: the pruned operations
+   * cannot be replayed, so the snapshot would lose their effects.
+   */
   toSnapshot(): Snapshot {
+    if (this.logPruned) {
+      throw new Error("cannot create a snapshot after pruneOpLog: pruned operations would be lost");
+    }
     return {
       version: 1,
       replicaId: this.replicaId,
       clock: this.clock.current(),
-      processedIds: Array.from(this.processed),
+      processedIds: [...this.processed],
       stateVector: this.getStateVector(),
       ops: this.opLog.slice(),
     };
   }
 
+  /**
+   * Restores a document by replaying the snapshot's operations. The clock is kept
+   * only when `myReplicaId` is omitted or equals the snapshot's replica id.
+   * @throws {Error} When the snapshot is unsupported or incomplete.
+   */
   static fromSnapshot(snap: Snapshot, myReplicaId?: ReplicaID): JsonCrdtDocument {
-    const reuseClock = !myReplicaId || myReplicaId === snap.replicaId;
-    const start = reuseClock ? snap.clock : 0;
-    const doc = new JsonCrdtDocument(myReplicaId ?? snap.replicaId, start);
-
-    for (const [p, c] of Object.entries(snap.stateVector)) {
-      doc.clock.observe({ c, p });
-    }
-
+    if (snap.version !== 1) throw new Error(`unsupported snapshot version ${snap.version}`);
+    const replicaId = myReplicaId ?? snap.replicaId;
+    const doc = new JsonCrdtDocument(replicaId, replicaId === snap.replicaId ? snap.clock : 0);
+    for (const [p, c] of Object.entries(snap.stateVector)) doc.clock.observe({ c, p });
     doc.receiveWireBatch(snap.ops);
-    for (const id of snap.processedIds) doc.processed.add(id);
+    if (doc.pendingById.size > 0 || doc.failedById.size > 0) {
+      throw new Error("corrupt snapshot: some operations could not be applied");
+    }
+    for (const id of snap.processedIds) {
+      if (!doc.processed.has(id)) throw new Error(`corrupt snapshot: operation ${id} is missing`);
+    }
     return doc;
   }
 
+  /**
+   * Applies a remote operation. It stays pending while a dependency is unprocessed
+   * or a list, element or predecessor it needs has not arrived.
+   * @throws {Error} When the operation is invalid and can never be applied.
+   */
   apply(op: Operation): void {
-    const idStr = tsToString(op.id);
-    if (this.processed.has(idStr)) return;
-    if (this.pendingById.has(idStr)) return;
-
-    for (const dep of op.deps) {
-      if (!this.processed.has(dep)) {
-        this.pendingById.set(idStr, op);
+    const id = tsToString(op.id);
+    if (this.processed.has(id) || this.pendingById.has(id)) return;
+    if (!this.depsSatisfied(op)) {
+      this.pendingById.set(id, op);
+      return;
+    }
+    try {
+      this.integrate(op);
+    } catch (error) {
+      if (error instanceof MissingPrerequisiteError) {
+        this.pendingById.set(id, op);
         return;
       }
+      throw error;
     }
+    this.drainPending();
+  }
 
-    switch (op.mut.kind) {
-      case "assign_primitive":
-        if (isOp(op, "assign_primitive")) handleAssignPrimitive(this.root, op);
-        break;
-      case "assign_empty_map":
-        if (isOp(op, "assign_empty_map")) handleAssignEmptyMap(this.root, op);
-        break;
-      case "assign_empty_list":
-        if (isOp(op, "assign_empty_list")) handleAssignEmptyList(this.root, op);
-        break;
-      case "insert_list_primitive":
-        if (isOp(op, "insert_list_primitive")) handleInsertListPrimitive(this.root, op);
-        break;
-      case "delete_key":
-        if (isOp(op, "delete_key")) handleDeleteKey(this.root, op);
-        break;
-      case "delete_list_element":
-        if (isOp(op, "delete_list_element")) handleDeleteListElement(this.root, op);
-        break;
-      case "assign_elem_primitive":
-        if (isOp(op, "assign_elem_primitive")) handleAssignElemPrimitive(this.root, op);
-        break;
-      case "assign_elem_empty_map":
-        if (isOp(op, "assign_elem_empty_map")) handleAssignElemEmptyMap(this.root, op);
-        break;
-      case "assign_elem_empty_list":
-        if (isOp(op, "assign_elem_empty_list")) handleAssignElemEmptyList(this.root, op);
-        break;
-      case "assign_elem_map_primitive":
-        if (isOp(op, "assign_elem_map_primitive")) handleAssignElemMapPrimitive(this.root, op);
-        break;
-      case "insert_elem_list_primitive":
-        if (isOp(op, "insert_elem_list_primitive")) handleInsertElemListPrimitive(this.root, op);
-        break;
-      case "delete_elem_list_element":
-        if (isOp(op, "delete_elem_list_element")) handleDeleteElemListElement(this.root, op);
-        break;
-      case "delete_elem_map_key":
-        if (isOp(op, "delete_elem_map_key")) handleDeleteElemMapKey(this.root, op);
-        break;
+  private depsSatisfied(op: Operation): boolean {
+    for (const dep of op.deps) {
+      if (!this.processed.has(dep)) return false;
     }
+    return true;
+  }
 
-    this.processed.add(idStr);
+  /** Applies the operation and records it. Throws before changing anything if it cannot be applied. */
+  private integrate(op: Operation): void {
+    applyOperation(this.root, op);
+    this.processed.add(tsToString(op.id));
     this.clock.observe(op.id);
+    if (op.id.c > seenUpTo(this.vector, op.id.p)) this.vector[op.id.p] = op.id.c;
     this.opLog.push(toWire(op));
-
-    if (!this.draining) this.drainPending();
   }
 
   private drainPending(): void {
-    this.draining = true;
-    try {
-      let progressed = true;
-      while (progressed) {
-        progressed = false;
-        const readyIds: TimestampStr[] = [];
-        for (const [pid, pop] of this.pendingById) {
-          let ready = true;
-          for (const dep of pop.deps) {
-            if (!this.processed.has(dep)) {
-              ready = false;
-              break;
-            }
-          }
-          if (ready) readyIds.push(pid);
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const [id, op] of [...this.pendingById]) {
+        if (!this.depsSatisfied(op)) continue;
+        try {
+          this.integrate(op);
+        } catch (error) {
+          if (error instanceof MissingPrerequisiteError) continue;
+          this.pendingById.delete(id);
+          this.failedById.set(id, { op, error });
+          continue;
         }
-        if (readyIds.length === 0) break;
+        this.pendingById.delete(id);
         progressed = true;
-        for (const pid of readyIds) {
-          const pop = this.pendingById.get(pid);
-          if (!pop) continue;
-          this.pendingById.delete(pid);
-          try {
-            this.apply(pop);
-          } catch (err) {
-            console.error("Failed to apply pending op", pid, err);
-          }
-        }
       }
-    } finally {
-      this.draining = false;
     }
+  }
+
+  private commitLocal(op: Operation): Operation {
+    for (const dep of op.deps) {
+      if (!this.processed.has(dep)) throw new Error(`unknown dependency ${dep}`);
+    }
+    this.integrate(op);
+    this.drainPending();
+    return op;
   }
 
   applyLocalAssign(cursor: Cursor, value: JsonPrimitive): Operation {
@@ -250,85 +242,73 @@ export class JsonCrdtDocument {
   }
 
   applyLocalAssignPrimitive(cursor: Cursor, value: JsonPrimitive): Operation {
-    const id = this.clock.tick();
     const deps = this.getMapKeyDeps(cursor.mapPath, cursor.key);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor,
+      cursor: cursorAt(cursor.mapPath, cursor.key),
       mut: { kind: "assign_primitive", value },
-    };
-    this.apply(op);
-    return op;
+    });
   }
 
   applyLocalAssignEmptyMap(cursor: Cursor): Operation {
-    const id = this.clock.tick();
     const deps = this.getMapKeyDeps(cursor.mapPath, cursor.key);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor,
+      cursor: cursorAt(cursor.mapPath, cursor.key),
       mut: { kind: "assign_empty_map" },
-    };
-    this.apply(op);
-    return op;
+    });
   }
 
   applyLocalAssignEmptyList(cursor: Cursor): Operation {
-    const id = this.clock.tick();
     const deps = this.getMapKeyDeps(cursor.mapPath, cursor.key);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor,
+      cursor: cursorAt(cursor.mapPath, cursor.key),
       mut: { kind: "assign_empty_list" },
-    };
-    this.apply(op);
-    return op;
+    });
   }
 
   applyLocalInsertListPrimitiveAtHead(cursorToList: Cursor, value: JsonPrimitive): Operation {
     return this.applyLocalInsertListPrimitiveAfter(cursorToList, LIST_HEAD, value);
   }
 
+  /** @throws {MissingPrerequisiteError} When the list or the predecessor does not exist. */
   applyLocalInsertListPrimitiveAfter(
     cursorToList: Cursor,
     afterElementId: typeof LIST_HEAD | ElemId,
     value: JsonPrimitive,
   ): Operation {
-    const id = this.clock.tick();
     const deps = new Set<TimestampStr>();
     if (afterElementId !== LIST_HEAD) deps.add(afterElementId);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor: cursorToList,
+      cursor: cursorAt(cursorToList.mapPath, cursorToList.key),
       mut: { kind: "insert_list_primitive", after: afterElementId, value },
-    };
-    this.apply(op);
-    return op;
+    });
   }
 
   applyLocalDeleteKey(cursor: Cursor): Operation {
-    const id = this.clock.tick();
     const deps = this.getMapKeyDeps(cursor.mapPath, cursor.key);
-    const op: Operation = { id, deps, cursor, mut: { kind: "delete_key" } };
-    this.apply(op);
-    return op;
+    return this.commitLocal({
+      id: this.clock.tick(),
+      deps,
+      cursor: cursorAt(cursor.mapPath, cursor.key),
+      mut: { kind: "delete_key" },
+    });
   }
 
   applyLocalDeleteListElement(cursorToList: Cursor, elementId: ElemId): Operation {
-    const id = this.clock.tick();
     const deps = this.getOuterListElemDeps(cursorToList, elementId);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor: cursorToList,
+      cursor: cursorAt(cursorToList.mapPath, cursorToList.key),
       mut: { kind: "delete_list_element", elementId },
-    };
-    this.apply(op);
-    return op;
+    });
   }
 
   applyLocalAssignElemPrimitive(
@@ -336,67 +316,49 @@ export class JsonCrdtDocument {
     elementId: ElemId,
     value: JsonPrimitive,
   ): Operation {
-    const id = this.clock.tick();
     const deps = this.getOuterListElemDeps(cursorToList, elementId);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor: cursorToList,
+      cursor: cursorAt(cursorToList.mapPath, cursorToList.key),
       mut: { kind: "assign_elem_primitive", elementId, value },
-    };
-    this.apply(op);
-    return op;
+    });
   }
 
   applyLocalAssignElemEmptyMap(cursorToList: Cursor, elementId: ElemId): Operation {
-    const id = this.clock.tick();
     const deps = this.getOuterListElemDeps(cursorToList, elementId);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor: cursorToList,
+      cursor: cursorAt(cursorToList.mapPath, cursorToList.key),
       mut: { kind: "assign_elem_empty_map", elementId },
-    };
-    this.apply(op);
-    return op;
+    });
   }
 
   applyLocalAssignElemEmptyList(cursorToList: Cursor, elementId: ElemId): Operation {
-    const id = this.clock.tick();
     const deps = this.getOuterListElemDeps(cursorToList, elementId);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor: cursorToList,
+      cursor: cursorAt(cursorToList.mapPath, cursorToList.key),
       mut: { kind: "assign_elem_empty_list", elementId },
-    };
-    this.apply(op);
-    return op;
+    });
   }
 
   applyLocalAssignElemMapPrimitive(
     cursorToList: Cursor,
     elementId: ElemId,
-    path: string[],
+    path: readonly string[],
     key: string,
     value: JsonPrimitive,
   ): Operation {
-    const id = this.clock.tick();
     const deps = this.getElemMapKeyDeps(cursorToList, elementId, path, key);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor: cursorToList,
-      mut: {
-        kind: "assign_elem_map_primitive",
-        elementId,
-        path: [...path],
-        key,
-        value,
-      },
-    };
-    this.apply(op);
-    return op;
+      cursor: cursorAt(cursorToList.mapPath, cursorToList.key),
+      mut: { kind: "assign_elem_map_primitive", elementId, path: [...path], key, value },
+    });
   }
 
   applyLocalInsertElemListPrimitiveAtHead(
@@ -413,23 +375,14 @@ export class JsonCrdtDocument {
     afterChildId: typeof LIST_HEAD | ElemId,
     value: JsonPrimitive,
   ): Operation {
-    const id = this.clock.tick();
-    const deps = new Set<TimestampStr>();
-    deps.add(elementId);
+    const deps = new Set<TimestampStr>([elementId]);
     if (afterChildId !== LIST_HEAD) deps.add(afterChildId);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor: cursorToList,
-      mut: {
-        kind: "insert_elem_list_primitive",
-        elementId,
-        after: afterChildId,
-        value,
-      },
-    };
-    this.apply(op);
-    return op;
+      cursor: cursorAt(cursorToList.mapPath, cursorToList.key),
+      mut: { kind: "insert_elem_list_primitive", elementId, after: afterChildId, value },
+    });
   }
 
   applyLocalDeleteElemListElement(
@@ -437,44 +390,36 @@ export class JsonCrdtDocument {
     elementId: ElemId,
     childElementId: ElemId,
   ): Operation {
-    const id = this.clock.tick();
     const deps = this.getInnerListElemDeps(cursorToList, elementId, childElementId);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor: cursorToList,
+      cursor: cursorAt(cursorToList.mapPath, cursorToList.key),
       mut: { kind: "delete_elem_list_element", elementId, childElementId },
-    };
-    this.apply(op);
-    return op;
+    });
   }
 
   applyLocalDeleteElemMapKey(
     cursorToList: Cursor,
     elementId: ElemId,
-    path: string[],
+    path: readonly string[],
     key: string,
   ): Operation {
-    const id = this.clock.tick();
     const deps = this.getElemMapKeyDeps(cursorToList, elementId, path, key);
-    const op: Operation = {
-      id,
+    return this.commitLocal({
+      id: this.clock.tick(),
       deps,
-      cursor: cursorToList,
+      cursor: cursorAt(cursorToList.mapPath, cursorToList.key),
       mut: { kind: "delete_elem_map_key", elementId, path: [...path], key },
-    };
-    this.apply(op);
-    return op;
+    });
   }
 
-  private getMapKeyDeps(mapPath: string[], key: string): Set<TimestampStr> {
-    const parent = descendMap(this.root, mapPath, undefined, false);
-    return parent ? new Set(parent.presence.get(key) ?? []) : new Set();
+  private getMapKeyDeps(mapPath: readonly string[], key: string): Set<TimestampStr> {
+    return new Set(findMap(this.root, mapPath)?.presence.get(key));
   }
 
   private getOuterListElemDeps(cursor: Cursor, elementId: ElemId): Set<TimestampStr> {
-    const list = getListNodeAt(this.root, cursor.mapPath, cursor.key);
-    return list ? new Set(list.presence.get(elementId) ?? []) : new Set();
+    return new Set(getListNodeAt(this.root, cursor.mapPath, cursor.key)?.presence.get(elementId));
   }
 
   private getInnerListElemDeps(
@@ -482,154 +427,61 @@ export class JsonCrdtDocument {
     elementId: ElemId,
     childElementId: ElemId,
   ): Set<TimestampStr> {
-    const outerList = getListNodeAt(this.root, cursor.mapPath, cursor.key);
-    const innerList = outerList?.elements.get(elementId)?.list;
-    return innerList ? new Set(innerList.presence.get(childElementId) ?? []) : new Set();
+    const outer = getListNodeAt(this.root, cursor.mapPath, cursor.key);
+    return new Set(outer?.elements.get(elementId)?.list?.presence.get(childElementId));
   }
 
   private getElemMapKeyDeps(
     cursor: Cursor,
     elementId: ElemId,
-    path: string[],
+    path: readonly string[],
     key: string,
   ): Set<TimestampStr> {
-    const outerList = getListNodeAt(this.root, cursor.mapPath, cursor.key);
-    const mapNode = outerList?.elements.get(elementId)?.map;
-    if (!mapNode) return new Set();
-    const parent = descendMap(mapNode, path, undefined, false);
-    return parent ? new Set(parent.presence.get(key) ?? []) : new Set();
+    const outer = getListNodeAt(this.root, cursor.mapPath, cursor.key);
+    const map = outer?.elements.get(elementId)?.map;
+    return new Set(map ? findMap(map, path)?.presence.get(key) : undefined);
   }
 
-  listElementIdAt(mapPath: string[], listKey: string, index: number): ElemId | undefined {
+  /** Id of the live element at `index`, counting only elements that are not deleted. */
+  listElementIdAt(mapPath: readonly string[], listKey: string, index: number): ElemId | undefined {
     const list = getListNodeAt(this.root, mapPath, listKey);
     if (!list || index < 0) return undefined;
-    let cur = list.next.get(LIST_HEAD);
-    let i = 0;
-    while (cur && cur !== LIST_TAIL) {
-      const pres = list.presence.get(cur);
-      if (pres && pres.size > 0) {
-        if (i === index) return cur;
-        i++;
-      }
-      cur = list.next.get(cur);
+    let position = 0;
+    for (const id of iterateLiveIds(list)) {
+      if (position === index) return id;
+      position++;
     }
     return undefined;
   }
 
-  listIndexOfElement(mapPath: string[], listKey: string, elementId: ElemId): number | undefined {
+  listIndexOfElement(
+    mapPath: readonly string[],
+    listKey: string,
+    elementId: ElemId,
+  ): number | undefined {
     const list = getListNodeAt(this.root, mapPath, listKey);
     if (!list) return undefined;
-    let cur = list.next.get(LIST_HEAD);
-    let i = 0;
-    while (cur && cur !== LIST_TAIL) {
-      const pres = list.presence.get(cur);
-      if (pres && pres.size > 0) {
-        if (cur === elementId) return i;
-        i++;
-      }
-      cur = list.next.get(cur);
+    let position = 0;
+    for (const id of iterateLiveIds(list)) {
+      if (id === elementId) return position;
+      position++;
     }
     return undefined;
   }
 
-  compact(gcVector: StateVector): void {
-    this.compactMap(this.root, gcVector);
-  }
-
+  /**
+   * Drops operations covered by `gcVector` from the log, so they are no longer
+   * exported as deltas. The document state is unchanged, but afterwards
+   * {@link JsonCrdtDocument.toSnapshot} throws: the state cannot be rebuilt from a trimmed log.
+   */
   pruneOpLog(gcVector: StateVector): void {
-    let w = 0;
-    for (let r = 0; r < this.opLog.length; r++) {
-      const op = this.opLog[r];
-      if (!op) continue;
-      const cap = gcVector[op.id.p] ?? 0;
-      if (op.id.c <= cap) continue;
-      this.opLog[w++] = op;
+    let write = 0;
+    for (const op of this.opLog) {
+      if (op.id.c <= seenUpTo(gcVector, op.id.p)) continue;
+      this.opLog[write++] = op;
     }
-    this.opLog.length = w;
-  }
-
-  private compactMap(node: MapNode, gc: StateVector): void {
-    for (const [k, pres] of node.presence.entries()) {
-      for (const id of pres) {
-        const ts = tsFromString(id);
-        if ((gc[ts.p] ?? 0) >= ts.c) pres.delete(id);
-      }
-      this.compactAtKey(node, k, gc);
-      const compositeEmpty =
-        !node.entries.has(namespaceKey("regT", k)) &&
-        !node.entries.has(namespaceKey("mapT", k)) &&
-        !node.entries.has(namespaceKey("listT", k));
-      if (pres.size === 0 && compositeEmpty) node.presence.delete(k);
-    }
-  }
-
-  private compactAtKey(parent: MapNode, key: string, gc: StateVector): void {
-    const regKey = namespaceKey("regT", key);
-    const r = parent.entries.get(regKey);
-    if (r && r.kind === "reg") {
-      for (const id of r.values.keys()) {
-        const ts = tsFromString(id);
-        if ((gc[ts.p] ?? 0) >= ts.c) r.values.delete(id);
-      }
-      if (r.values.size === 0) parent.entries.delete(regKey);
-    }
-    const mapKey = namespaceKey("mapT", key);
-    const m = parent.entries.get(mapKey);
-    if (m && m.kind === "map") {
-      this.compactMap(m, gc);
-      if (m.presence.size === 0 && m.entries.size === 0) parent.entries.delete(mapKey);
-    }
-    const listKey = namespaceKey("listT", key);
-    const l = parent.entries.get(listKey);
-    if (l && l.kind === "list") {
-      this.compactList(l, gc);
-      if (l.presence.size === 0 && l.elements.size === 0) {
-        parent.entries.delete(listKey);
-      }
-    }
-  }
-
-  private compactList(list: ListNode, gc: StateVector): void {
-    const newNext = new Map<typeof LIST_HEAD | ElemId, typeof LIST_TAIL | ElemId>();
-    let prev: typeof LIST_HEAD | ElemId = LIST_HEAD;
-
-    let cur = list.next.get(LIST_HEAD);
-    while (cur && cur !== LIST_TAIL) {
-      const id = cur;
-      const pres = list.presence.get(id);
-      if (pres) {
-        for (const pid of pres) {
-          const ts = tsFromString(pid);
-          if ((gc[ts.p] ?? 0) >= ts.c) pres.delete(pid);
-        }
-      }
-
-      const container = list.elements.get(id);
-      const containerEmpty =
-        !container ||
-        ((container.reg?.values.size ?? 0) === 0 &&
-          (container.map?.entries.size ?? 0) === 0 &&
-          (container.map?.presence.size ?? 0) === 0 &&
-          (container.list?.elements.size ?? 0) === 0);
-
-      if ((pres && pres.size > 0) || !containerEmpty) {
-        if (!pres) list.presence.set(id, new Set());
-        newNext.set(prev, id);
-        prev = id;
-      } else {
-        list.elements.delete(id);
-        list.presence.delete(id);
-      }
-
-      cur = list.next.get(id);
-    }
-
-    newNext.set(prev, LIST_TAIL);
-    list.next = newNext;
-
-    for (const [key, pres] of list.presence) {
-      if (pres.size === 0 && !newNext.has(key)) list.presence.delete(key);
-    }
+    if (write < this.opLog.length) this.logPruned = true;
+    this.opLog.length = write;
   }
 
   debugView(): DebugMap {
@@ -637,54 +489,33 @@ export class JsonCrdtDocument {
   }
 
   private debugMap(node: MapNode): DebugMap {
-    const out: Record<string, DebugComposite> = {};
-    const keys = Array.from(node.presence.keys())
-      .filter((k) => {
-        const pres = node.presence.get(k);
-        return pres !== undefined && pres.size > 0;
-      })
+    const out: DebugMap = Object.create(null);
+    const keys = [...node.presence]
+      .filter(([, presence]) => presence.size > 0)
+      .map(([key]) => key)
       .toSorted();
-
-    for (const plainKey of keys) {
+    for (const key of keys) {
       const composite: DebugComposite = {};
-
-      const regNode = node.entries.get(namespaceKey("regT", plainKey));
-      if (regNode && regNode.kind === "reg") {
-        const pairs = Array.from(regNode.values.entries());
-        pairs.sort(([a], [b]) => cmpTimestampStr(a, b));
-        composite.reg = pairs.map(([, v]) => v);
-      }
-
-      const mapNode = node.entries.get(namespaceKey("mapT", plainKey));
-      if (mapNode && mapNode.kind === "map") composite.map = this.debugMap(mapNode);
-
-      const listNode = node.entries.get(namespaceKey("listT", plainKey));
-      if (listNode && listNode.kind === "list") composite.list = this.debugList(listNode);
-
-      if (Object.keys(composite).length > 0) out[plainKey] = composite;
+      const reg = node.entries.get(namespaceKey("regT", key));
+      if (reg?.kind === "reg") composite.reg = sortedValues(reg);
+      const map = node.entries.get(namespaceKey("mapT", key));
+      if (map?.kind === "map") composite.map = this.debugMap(map);
+      const list = node.entries.get(namespaceKey("listT", key));
+      if (list?.kind === "list") composite.list = this.debugList(list);
+      if (Object.keys(composite).length > 0) out[key] = composite;
     }
     return out;
   }
 
   private debugList(list: ListNode): DebugList {
-    const result: Array<{ id: ElemId; value: DebugComposite }> = [];
-    let cur = list.next.get(LIST_HEAD);
-    while (cur && cur !== LIST_TAIL) {
-      const id = cur;
-      const pres = list.presence.get(id);
-      if (pres && pres.size > 0) {
-        const container = list.elements.get(id);
-        const composite: DebugComposite = {};
-        if (container?.reg) {
-          const byId = Array.from(container.reg.values.entries());
-          byId.sort(([a], [b]) => cmpTimestampStr(a, b));
-          composite.reg = byId.map(([, v]) => v);
-        }
-        if (container?.map) composite.map = this.debugMap(container.map);
-        if (container?.list) composite.list = this.debugList(container.list);
-        result.push({ id, value: composite });
-      }
-      cur = list.next.get(id);
+    const result: DebugList = [];
+    for (const id of iterateLiveIds(list)) {
+      const container = list.elements.get(id);
+      const value: DebugComposite = {};
+      if (container?.reg) value.reg = sortedValues(container.reg);
+      if (container?.map) value.map = this.debugMap(container.map);
+      if (container?.list) value.list = this.debugList(container.list);
+      result.push({ id, value });
     }
     return result;
   }
