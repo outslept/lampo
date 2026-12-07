@@ -1,7 +1,7 @@
 {
   "name": "lampo",
   "version": "0.1.0",
-  "description": "Operation-based JSON CRDT with causal Map, List (RGA), and MV-Register",
+  "description": "Operation-based JSON CRDT: add-wins maps, RGA lists and multi-value registers with Lamport timestamps. Zero dependencies.",
   "files": [
     "dist"
   ],
@@ -38,5 +38,16 @@
   "engines": {
     "node": ">=22"
   },
-  "packageManager": "pnpm@11.23.0"
+  "packageManager": "pnpm@11.23.0",
+  "keywords": [
+    "crdt",
+    "json-crdt",
+    "rga",
+    "mv-register",
+    "lamport-clock",
+    "local-first",
+    "collaborative-editing",
+    "replication",
+    "typescript"
+  ]
 }
